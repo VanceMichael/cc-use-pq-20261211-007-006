@@ -1,6 +1,7 @@
 import {FormatError} from '../wire/bytes.js';
 import {type InstrumentRecord, TESTS} from '../wire/examination.js';
 import {activeRound, applyExamination, type Lot, lotPhase, nextExpected, type Rejection} from './lots.js';
+import {PolicyBook, legacyBook} from './policy.js';
 
 export type RegisterResult =
   | {state: 'accepted'; lot: string}
@@ -22,6 +23,7 @@ function serialKey(meter: number, serial: number): string {
 export interface RegistrySummary {
   lots: number;
   collecting: number;
+  reviewPending: number;
   failed: number;
   qualified: number;
   void: number;
@@ -32,6 +34,8 @@ export interface RegistrySummary {
 export class Registry {
   private readonly lots = new Map<string, Lot>();
   private readonly serials = new Map<string, SerialEntry>();
+
+  constructor(private readonly book: PolicyBook = legacyBook()) {}
 
   admit(record: InstrumentRecord): RegisterResult {
     const key = serialKey(record.meter, record.serial);
@@ -45,7 +49,7 @@ export class Registry {
     }
 
     const lotId = record.event.lot;
-    const decision = applyExamination(this.lots.get(lotId), record);
+    const decision = applyExamination(this.lots.get(lotId), record, this.book);
     let outcome: RecordedResult;
     if (decision.accepted) {
       this.lots.set(lotId, decision.lot);
@@ -73,9 +77,12 @@ export class Registry {
   }
 
   totals(): RegistrySummary {
-    const stats: RegistrySummary = {lots: this.lots.size, collecting: 0, failed: 0, qualified: 0,
-                                   void: 0, acceptedSerials: 0, rejectedSerials: 0};
-    for (const lot of this.lots.values()) stats[lotPhase(lot)]++;
+    const stats: RegistrySummary = {lots: this.lots.size, collecting: 0, reviewPending: 0, failed: 0,
+                                    qualified: 0, void: 0, acceptedSerials: 0, rejectedSerials: 0};
+    for (const lot of this.lots.values()) {
+      const phase = lotPhase(lot);
+      stats[phase === 'review-pending' ? 'reviewPending' : phase]++;
+    }
     for (const entry of this.serials.values()) {
       if (entry.outcome.state === 'accepted') stats.acceptedSerials++;
       else stats.rejectedSerials++;
@@ -94,6 +101,8 @@ export function lotView(lot: Lot) {
     meter: lot.intake.meter,
     phase,
     round: round.number,
+    ...(round.sample ? {sampledOn: round.sample.day, samplingSerial: round.sample.serial} : {}),
+    policies: [...lot.policies],
     readings: TESTS.filter(metric => round.readings[metric]).map(metric => ({
       metric,
       basisPoints: round.readings[metric]!.basisPoints,

@@ -113,6 +113,7 @@ test('every declared event encodes and decodes without losing its source digest'
     {action:'close',lot:'W-07',round:2},
     {action:'retest',lot:'W-07',round:2,reason:'仪器待比对'},
     {action:'void',lot:'W-07',round:3,reason:'样本搬运受损'},
+    {action:'sample',lot:'W-07',round:3,day:20543},
   ];
   for(const [index,event] of events.entries()) {
     const bytes=encode(event,99,index+11);

@@ -1,6 +1,7 @@
 import {FormatError, sha256} from '../wire/bytes.js';
 import {TESTS, type Measure} from '../wire/examination.js';
 import {activeRound, type Evidence, type Lot, lotPhase} from '../lab/lots.js';
+import {type Limits} from '../lab/rules.js';
 
 export interface DocumentReading {
   metric: Measure;
@@ -15,6 +16,11 @@ interface ReceiptBody {
   grams: number;
   round: number;
   policy: string;
+  // The limits actually applied to this round, carried to the receiver so an
+  // independent review never has to look up a "current" policy table.
+  limits: Limits;
+  // Present whenever sampling evidence exists; absent only on legacy fixtures.
+  sampledOn?: number;
   intake: Evidence;
   readings: DocumentReading[];
   decision: Evidence;
@@ -24,6 +30,8 @@ interface ReceiptBody {
     request: Evidence;
     previousDecision: Evidence;
     previousFailures: Measure[];
+    previousPolicy: string;
+    sampledOn?: number;
   }[];
 }
 
@@ -44,6 +52,8 @@ function bodyDigest(body: ReceiptBody): string {
     grams: body.grams,
     round: body.round,
     policy: body.policy,
+    limits: body.limits,
+    ...(body.sampledOn !== undefined ? {sampledOn: body.sampledOn} : {}),
     intake: sourceOnly(body.intake),
     readings: body.readings.map(reading => ({
       metric: reading.metric, basisPoints: reading.basisPoints, evidence: sourceOnly(reading.evidence),
@@ -52,6 +62,8 @@ function bodyDigest(body: ReceiptBody): string {
     retestTrail: body.retestTrail.map(step => ({
       round: step.round, reason: step.reason, request: sourceOnly(step.request),
       previousDecision: sourceOnly(step.previousDecision), previousFailures: step.previousFailures,
+      previousPolicy: step.previousPolicy,
+      ...(step.sampledOn !== undefined ? {sampledOn: step.sampledOn} : {}),
     })),
   }));
 }
@@ -68,6 +80,8 @@ export function issueReceipt(lot: Lot): Receipt {
     grams: lot.grams,
     round: round.number,
     policy: round.close.verdict.policy,
+    limits: structuredClone(round.close.verdict.limits),
+    ...(round.close.sampledOn !== undefined ? {sampledOn: round.close.sampledOn} : {}),
     intake: sourceOnly(lot.intake),
     readings: TESTS.map(metric => {
       const reading = round.readings[metric]!;
@@ -82,6 +96,8 @@ export function issueReceipt(lot: Lot): Receipt {
         request: sourceOnly(later.retest!.marks),
         previousDecision: sourceOnly(previous.marks),
         previousFailures: [...previous.verdict.failed],
+        previousPolicy: previous.verdict.policy,
+        ...(later.sample ? {sampledOn: later.sample.day} : {}),
       };
     }),
   };
@@ -89,6 +105,23 @@ export function issueReceipt(lot: Lot): Receipt {
 }
 
 export type ReceiptStatus = 'current' | 'withdrawn' | 'unknown' | 'changed' | 'invalid';
+
+/**
+ * Self-contained cross-check used by independent reviewers that hold several
+ * policy tables. It compares readings against the limits embedded in the
+ * document itself: appending a third table elsewhere cannot change the answer.
+ */
+export function receiptSelfCheck(receipt: Receipt): boolean {
+  if (!receipt || receipt.schema !== 1 || !receipt.limits) return false;
+  const complete = receipt.readings.length === TESTS.length
+    && TESTS.every(metric => receipt.readings.some(reading => reading.metric === metric));
+  if (!complete) return false;
+  const withinLimits = receipt.readings.every(reading => {
+    const limit = receipt.limits[reading.metric];
+    return limit !== undefined && reading.basisPoints <= limit;
+  });
+  return withinLimits && receipt.digest === bodyDigest(receipt);
+}
 
 export function checkReceipt(receipt: Receipt, lot: Lot | undefined): ReceiptStatus {
   try {

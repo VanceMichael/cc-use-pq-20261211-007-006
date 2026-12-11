@@ -1,4 +1,5 @@
-import {type Lot, type Evidence, lotPhase, activeRound} from './lots.js';
+import {type Lot, type Evidence, lotPhase, activeRound, measurements} from './lots.js';
+import {missingMetrics} from './rules.js';
 import {TESTS} from '../wire/examination.js';
 
 export function roundHistory(lot: Lot) {
@@ -9,7 +10,10 @@ export function roundHistory(lot: Lot) {
     intake: lot.intake,
     rounds: lot.history.map(round => ({
       number: round.number,
-      state: round.close ? round.close.verdict.qualified ? 'qualified' : 'failed' : 'collecting',
+      state: round.close ? round.close.verdict.qualified ? 'qualified' : 'failed'
+        : missingMetrics(measurements(round)).length ? 'collecting'
+          : (!round.sample && lot.policies.length > 1) ? 'review-pending' : 'collecting',
+      ...(round.sample ? {sample: round.sample} : {}),
       readings: TESTS.flatMap(metric => {
         const reading = round.readings[metric];
         return reading ? [{metric, ...reading}] : [];

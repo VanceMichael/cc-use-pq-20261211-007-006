@@ -11,9 +11,12 @@ export type Examination =
   | {action: 'reading'; lot: string; round: number; metric: Measure; basisPoints: number}
   | {action: 'close'; lot: string; round: number}
   | {action: 'retest'; lot: string; round: number; reason: string}
-  | {action: 'void'; lot: string; round: number; reason: string};
+  | {action: 'void'; lot: string; round: number; reason: string}
+  // Sampling evidence: the epoch day the round's sample was actually taken.
+  // It is distinct from the day the frame file reaches the desk.
+  | {action: 'sample'; lot: string; round: number; day: number};
 
-const KINDS = {open: 1, reading: 2, close: 3, retest: 4, void: 5} as const;
+const KINDS = {open: 1, reading: 2, close: 3, retest: 4, void: 5, sample: 6} as const;
 export interface InstrumentRecord {
   meter: number;
   serial: number;
@@ -62,6 +65,9 @@ export function decode(frame: Envelope): InstrumentRecord {
     case KINDS.void:
       event = {action: 'void', lot, round: round(input.u16()), reason: note(input.text())};
       break;
+    case KINDS.sample:
+      event = {action: 'sample', lot, round: round(input.u16()), day: uint(input.u32(), 'sampling day')};
+      break;
     default:
       throw new FormatError('event-type', 'unknown examination operation');
   }
@@ -86,6 +92,9 @@ export function encode(event: Examination, meter: number, serial: number): Buffe
     case 'retest':
     case 'void':
       payload.u16(round(event.round)).text(note(event.reason));
+      break;
+    case 'sample':
+      payload.u16(round(event.round)).u32(uint(event.day, 'sampling day'));
       break;
   }
   return frameBytes({version: 1, kind: KINDS[event.action], meter, serial, payload: payload.build()});

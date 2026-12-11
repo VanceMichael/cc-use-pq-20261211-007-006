@@ -11,6 +11,8 @@ import {Checkpoint} from '../src/desk/checkpoint.js';
 import {readDesk, receiveExport} from '../src/desk/files.js';
 import {demonstration, run} from '../src/desk/cli.js';
 import {type Handoff} from '../src/desk/handoff.js';
+import {PolicyBook, isoDay} from '../src/lab/policy.js';
+import {legacyPolicy} from '../src/lab/rules.js';
 
 const lot='MAIZE-06';
 const opening:Examination={action:'open',lot,crop:'maize',grams:700};
@@ -156,6 +158,55 @@ test('hand-off marks cleared, waiting, failed, missing and withdrawn separately'
   const lightweight=service.handoff({...manifest,includeReceipts:false}) as Handoff;
   assert.equal(lightweight.receipts,undefined);
   assert.equal(lightweight.cleared[0]!.digest,changed.current.cleared[0]!.digest);
+});
+
+test('a timetable transition holds undated rounds and clears them once sampling evidence arrives', async () => {
+  const cutover=isoDay('2026-03-01');
+  const tableB={...structuredClone(legacyPolicy),id:'desk-2026-B',effectiveFrom:cutover,
+    limits:{...legacyPolicy.limits,wheat:{moisture:1300,foreignMatter:100,damaged:800}}};
+  const service=IntakeService.withPolicies(PolicyBook.create([legacyPolicy,tableB]));
+  const held='HELD-06';
+  const events:Examination[]=[
+    {action:'open',lot:held,crop:'wheat',grams:600},
+    // 1275 fails the old table (1250) but passes the new one (1300): picking a
+    // policy by arrival day instead of sampling day would flip this verdict.
+    {action:'reading',lot:held,round:1,metric:'moisture',basisPoints:1275},
+    {action:'reading',lot:held,round:1,metric:'foreignMatter',basisPoints:50},
+    {action:'reading',lot:held,round:1,metric:'damaged',basisPoints:400},
+    {action:'close',lot:held,round:1},
+  ];
+  await service.ingest(frames(events,1));
+  assert.equal(service.status(held).phase,'review-pending');
+  assert.equal(service.summary().reviewPending,1);
+  const handoff=service.handoff({name:'TRANSITION',lots:[held],includeReceipts:false}) as Handoff;
+  assert.equal(handoff.qualified,0);
+  assert.deepEqual(handoff.holds,[{lot:held,round:1,reason:'policy-review',
+    detail:'sampling day missing while more than one policy may apply'}]);
+
+  // Late sampling evidence for the old round: old table applies by sampling day
+  // and the reading fails; a resample after the cutover then qualifies under B.
+  await service.ingest(frames([
+    {action:'sample',lot:held,round:1,day:isoDay('2026-02-10')},
+    {action:'close',lot:held,round:1},
+  ],6));
+  assert.equal(service.status(held).phase,'failed');
+  await service.ingest(frames([
+    {action:'retest',lot:held,round:1,reason:'过渡后重新取样'},
+    {action:'sample',lot:held,round:2,day:isoDay('2026-04-02')},
+    {action:'reading',lot:held,round:2,metric:'moisture',basisPoints:1275},
+    {action:'reading',lot:held,round:2,metric:'foreignMatter',basisPoints:50},
+    {action:'reading',lot:held,round:2,metric:'damaged',basisPoints:400},
+    {action:'close',lot:held,round:2},
+  ],8));
+  const after=service.handoff({name:'TRANSITION',lots:[held],includeReceipts:false},handoff) as
+    {changes:{added:string[]};current:Handoff};
+  assert.deepEqual(after.changes.added,[held]);
+  assert.equal(after.current.qualified,1);
+  const receipt=service.receipt(held);
+  assert.equal(receipt.policy,'desk-2026-B');
+  assert.equal(receipt.limits.moisture,1300);
+  assert.equal(receipt.sampledOn,isoDay('2026-04-02'));
+  assert.equal(receipt.retestTrail[0]!.previousPolicy,'desk-2026-A');
 });
 
 test('persistent reload retains rejected identity as well as accepted samples', async () => {

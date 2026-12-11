@@ -3,7 +3,7 @@ import {Checkpoint} from './checkpoint.js';
 import {activeRound, lotPhase, type Lot} from '../lab/lots.js';
 import {issueReceipt, type Receipt} from './receipts.js';
 
-type HoldReason = 'unknown-lot' | 'unclosed' | 'failed' | 'withdrawn' | 'outside-consignment';
+type HoldReason = 'unknown-lot' | 'unclosed' | 'policy-review' | 'failed' | 'withdrawn' | 'outside-consignment';
 type Document = {lot: string; round: number; decisionSerial: number; receipt: Receipt};
 type Hold = {lot: string; reason: HoldReason; round?: number; detail?: string};
 
@@ -59,6 +59,9 @@ function check(lot: Lot | undefined, lotID: string): {hold: Hold} | {document: D
   switch (lotPhase(lot)) {
     case 'collecting':
       return {hold: {...base, reason: 'unclosed'}};
+    case 'review-pending':
+      return {hold: {...base, reason: 'policy-review',
+        detail: 'sampling day missing while more than one policy may apply'}};
     case 'failed':
       return {hold: {...base, reason: 'failed', detail: round.close!.verdict.failed.join(', ')}};
     case 'void':

@@ -56,6 +56,9 @@ function specimen(input: unknown): Specimen {
       case 'void':
         event = {action, lot, round, reason: note(text(row,'reason'))};
         break;
+      case 'sample':
+        event = {action, lot, round, day: number(row, 'day')};
+        break;
       default:
         throw new FormatError('fixture', 'unknown fixture action');
     }

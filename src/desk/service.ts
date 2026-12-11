@@ -8,6 +8,7 @@ import {ExportReconciliation} from '../lab/reconciliation.js';
 import {checkHandoff, consignment, type Handoff, makeHandoff} from './handoff.js';
 import {inspectDesk} from './inspection.js';
 import {lotView} from '../lab/registry.js';
+import {PolicyBook} from '../lab/policy.js';
 
 type Outcome = 'accepted' | 'rejected' | 'duplicate' | 'conflict' | 'wire-fault' | 'entry-fault' | 'undeclared-meter';
 interface Finding {
@@ -28,12 +29,19 @@ const MAX_FINDINGS = 200;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 
 export class IntakeService {
-  constructor(private checkpoint = new Checkpoint()) {}
+  constructor(private checkpoint = new Checkpoint(), readonly book: PolicyBook = checkpoint.policyBook) {}
+
+  static withPolicies(book: PolicyBook): IntakeService {
+    return new IntakeService(new Checkpoint(book), book);
+  }
 
   async ingest(chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
                declaration?: ExportDeclaration): Promise<IntakeReport> {
     const verification = declaration && new ExportVerification(declaration);
     const reconciliation = declaration && new ExportReconciliation(declaration);
+    // Replaying through serialization keeps the failed-import guarantee: an
+    // error mid-stream leaves this.checkpoint byte-identical, and the replay
+    // restores the exact frozen timetable regardless of books appended later.
     const staged = Checkpoint.parse(this.checkpoint.serialize());
     const report: IntakeReport = {
       bytes: 0,

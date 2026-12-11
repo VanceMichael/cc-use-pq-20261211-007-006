@@ -1,6 +1,7 @@
 import {FormatError, sha256} from '../wire/bytes.js';
 import {type InstrumentRecord} from '../wire/examination.js';
 import {Registry, type RegisterResult} from '../lab/registry.js';
+import {PolicyBook, legacyBook, type PolicyTable} from '../lab/policy.js';
 
 const MAX_ENTRIES = 25_000;
 
@@ -11,6 +12,9 @@ interface JournalEntry {
 
 export interface JournalBody {
   version: 1;
+  // Frozen timetable: replay must use exactly the policies that were in force
+  // while evidence was admitted. Tables appended later never rewrite history.
+  policies?: PolicyTable[];
   entries: JournalEntry[];
 }
 
@@ -22,9 +26,19 @@ function validRecord(value: InstrumentRecord): boolean {
 }
 
 export class Checkpoint {
-  private readonly registry = new Registry();
+  private readonly registry: Registry;
+  private readonly book: PolicyBook;
   private readonly entries: JournalEntry[] = [];
   private readonly sourceRows = new Map<string, JournalEntry[]>();
+
+  constructor(book: PolicyBook = legacyBook()) {
+    this.book = book;
+    this.registry = new Registry(book);
+  }
+
+  get policyBook(): PolicyBook {
+    return this.book;
+  }
 
   append(record: InstrumentRecord): RegisterResult {
     if (!validRecord(record)) throw new FormatError('checkpoint-record', 'invalid evidence record');
@@ -65,7 +79,13 @@ export class Checkpoint {
   }
 
   serialize(): string {
-    const body: JournalBody = {version: 1, entries: this.entries};
+    // Omit the frozen timetable on legacy single-policy ledgers so older
+    // readers can still parse the journal; the default book is identical.
+    const body: JournalBody = {
+      version: 1,
+      ...(this.book.size > 1 ? {policies: this.book.snapshot()} : {}),
+      entries: this.entries,
+    };
     return JSON.stringify({body, digest: sha256(JSON.stringify(body))});
   }
 
@@ -85,7 +105,10 @@ export class Checkpoint {
     if (sha256(JSON.stringify(journal.body)) !== journal.digest) {
       throw new FormatError('journal-digest', 'the intake ledger does not match its stored digest');
     }
-    const checkpoint = new Checkpoint();
+    const book = journal.body.policies
+      ? PolicyBook.restore(structuredClone(journal.body.policies))
+      : legacyBook();
+    const checkpoint = new Checkpoint(book);
     for (const entry of journal.body.entries) {
       if (!entry || JSON.stringify(checkpoint.append(entry.record)) !== JSON.stringify(entry.result)) {
         throw new FormatError('journal-replay', 'stored outcome differs from replay');

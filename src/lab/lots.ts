@@ -1,5 +1,7 @@
 import {type Crop, type Examination, type InstrumentRecord, type Measure, TESTS} from '../wire/examination.js';
-import {type Verdict, determineVerdict, minimumMass, missingMetrics, requireMeasurements} from './rules.js';
+import {FormatError} from '../wire/bytes.js';
+import {type Verdict, requireMeasurements, missingMetrics, minimumMassUnder, verdictUnder} from './rules.js';
+import {PolicyBook} from './policy.js';
 
 export interface Evidence {
   meter: number;
@@ -11,9 +13,14 @@ export interface Observation extends Evidence {
   basisPoints: number;
 }
 
+export interface SamplingMark extends Evidence {
+  day: number;
+}
+
 export interface EndOfRound {
   marks: Evidence;
   verdict: Verdict;
+  sampledOn?: number;
 }
 
 export interface Retest {
@@ -31,6 +38,7 @@ export interface VoidNotice {
 export interface Round {
   number: number;
   readings: Partial<Record<Measure, Observation>>;
+  sample?: SamplingMark;
   retest?: Retest;
   close?: EndOfRound;
 }
@@ -40,12 +48,16 @@ export interface Lot {
   crop: Crop;
   grams: number;
   intake: Evidence;
+  // Policy ids frozen at intake; ambiguity display never depends on tables
+  // appended after the sample arrived at the desk.
+  policies: string[];
   history: Round[];
   void?: VoidNotice;
 }
 
 export type Rejection = 'not-found' | 'lot-exists' | 'insufficient-mass' | 'voided' | 'outdated-round'
-  | 'wrong-meter' | 'already-measured' | 'not-open' | 'missing-values' | 'retest-not-allowed' | 'retest-limit';
+  | 'wrong-meter' | 'already-measured' | 'not-open' | 'missing-values' | 'retest-not-allowed' | 'retest-limit'
+  | 'sampling-recorded' | 'policy-review-pending' | 'sampling-gap';
 export type LotDecision = {accepted: true; lot: Lot} | {accepted: false; code: Rejection; message: string};
 
 const MAX_ROUNDS = 4;
@@ -71,9 +83,10 @@ export function measurements(round: Round): Partial<Record<Measure, number>> {
   return values;
 }
 
-function open(lot: Lot | undefined, event: Extract<Examination, {action: 'open'}>, marks: Evidence): LotDecision {
+function open(lot: Lot | undefined, event: Extract<Examination, {action: 'open'}>, marks: Evidence,
+             book: PolicyBook): LotDecision {
   if (lot) return refuse('lot-exists', 'this sample ID already has a permanent intake record');
-  if (event.grams < minimumMass(event.crop)) {
+  if (event.grams < minimumMassUnder(book.snapshot()[0]!, event.crop)) {
     return refuse('insufficient-mass', 'the lot falls short of the sample mass for this crop');
   }
   return {accepted: true, lot: {
@@ -81,6 +94,7 @@ function open(lot: Lot | undefined, event: Extract<Examination, {action: 'open'}
     crop: event.crop,
     grams: event.grams,
     intake: marks,
+    policies: book.ids(),
     history: [{number: 1, readings: {}}],
   }};
 }
@@ -99,13 +113,37 @@ function addObservation(lot: Lot, round: Round, event: Extract<Examination, {act
   }});
 }
 
-function close(lot: Lot, round: Round, marks: Evidence): LotDecision {
+function recordSampling(lot: Lot, round: Round, event: Extract<Examination, {action: 'sample'}>,
+                        marks: Evidence): LotDecision {
+  if (round.close) return refuse('not-open', 'closed rounds cannot accept further sampling evidence');
+  if (round.sample) return refuse('sampling-recorded', 'the sampling day for this round is already evidenced');
+  return replaceRound(lot, {...round, sample: {...marks, day: event.day}});
+}
+
+function close(lot: Lot, round: Round, marks: Evidence, book: PolicyBook): LotDecision {
   if (round.close) return refuse('not-open', 'the round already has a verdict');
   const readings = measurements(round);
   const missing = missingMetrics(readings);
   if (missing.length) return refuse('missing-values', 'missing measurements: ' + missing.join(', '));
-  const verdict = determineVerdict(lot.crop, requireMeasurements(readings));
-  return replaceRound(lot, {...round, close: {marks, verdict}});
+  let table;
+  if (round.sample) {
+    try {
+      table = book.effectiveOn(round.sample.day);
+    } catch (error) {
+      if (!(error instanceof FormatError) || error.code !== 'policy-gap') throw error;
+      return refuse('sampling-gap', 'no policy table covers the evidenced sampling day');
+    }
+  } else {
+    table = book.unambiguousTable();
+    if (!table) {
+      return refuse('policy-review-pending',
+        'no sampling day is evidenced and more than one policy may apply; hold for supplementary review');
+    }
+  }
+  const verdict = verdictUnder(table, lot.crop, requireMeasurements(readings));
+  return replaceRound(lot, {...round, close: {
+    marks, verdict, ...(round.sample ? {sampledOn: round.sample.day} : {}),
+  }});
 }
 
 function retest(lot: Lot, round: Round, marks: Evidence, reason: string): LotDecision {
@@ -118,10 +156,11 @@ function retest(lot: Lot, round: Round, marks: Evidence, reason: string): LotDec
   return {accepted: true, lot: {...lot, history: [...lot.history, next]}};
 }
 
-export function applyExamination(existing: Lot | undefined, record: InstrumentRecord): LotDecision {
+export function applyExamination(existing: Lot | undefined, record: InstrumentRecord,
+                                 book: PolicyBook): LotDecision {
   const {event} = record;
   const marks = evidenceOf(record);
-  if (event.action === 'open') return open(existing, event, marks);
+  if (event.action === 'open') return open(existing, event, marks, book);
   if (!existing) return refuse('not-found', 'the sample ID has no intake record');
   if (existing.void) return refuse('voided', 'the sample ID was permanently voided');
   if (existing.intake.meter !== record.meter) {
@@ -131,19 +170,23 @@ export function applyExamination(existing: Lot | undefined, record: InstrumentRe
   if (event.round !== round.number) return refuse('outdated-round', 'event round does not match the current round');
   switch (event.action) {
     case 'reading': return addObservation(existing, round, event, marks);
-    case 'close': return close(existing, round, marks);
+    case 'sample': return recordSampling(existing, round, event, marks);
+    case 'close': return close(existing, round, marks, book);
     case 'retest': return retest(existing, round, marks, event.reason);
     case 'void': return {accepted: true, lot: {...existing, void: {marks, reason: event.reason, round: round.number}}};
   }
 }
 
-export type LotPhase = 'collecting' | 'failed' | 'qualified' | 'void';
+export type LotPhase = 'collecting' | 'review-pending' | 'failed' | 'qualified' | 'void';
 
 export function lotPhase(lot: Lot): LotPhase {
   if (lot.void) return 'void';
   const round = activeRound(lot);
-  if (!round.close) return 'collecting';
-  return round.close.verdict.qualified ? 'qualified' : 'failed';
+  if (round.close) return round.close.verdict.qualified ? 'qualified' : 'failed';
+  if (missingMetrics(measurements(round)).length) return 'collecting';
+  // Readings are complete but the applicable timetable cannot be pinned yet.
+  if (!round.sample && lot.policies.length > 1) return 'review-pending';
+  return 'collecting';
 }
 
 export function nextExpected(lot: Lot): string[] {
@@ -151,6 +194,7 @@ export function nextExpected(lot: Lot): string[] {
   if (phase === 'void') return [];
   if (phase === 'qualified') return ['issue', 'void'];
   if (phase === 'failed') return lot.history.length < MAX_ROUNDS ? ['retest', 'void'] : ['void'];
+  if (phase === 'review-pending') return ['sample', 'void'];
   const missing = missingMetrics(measurements(activeRound(lot)));
   return missing.length ? [...missing, 'void'] : ['close', 'void'];
 }
